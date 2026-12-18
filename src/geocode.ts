@@ -15,7 +15,9 @@ export async function reverseGeocodeMapsco(latitude: number, longitude: number) 
 
   const data = await response.json();
   const { house_number, road, suburb } = data.address;
-  return `${house_number} ${road} ${suburb}`;
+  if (!house_number || !road) throw new Error("Maps.co did not return a street address");
+  const street = `${house_number} ${road}`;
+  return suburb ? `${street}, ${suburb}` : street;
 }
 
 export async function reverseGeocodeGeoNames(latitude: number, longitude: number) {

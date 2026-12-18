@@ -2,11 +2,14 @@ import { Hono } from "hono";
 import { serve } from "@hono/node-server";
 import { chromium } from "playwright";
 import { reverseGeocode } from "./geocode.js";
-import { submitServiceRequest } from "./problem.js";
+import { PORTAL_TIME_ZONE, submitServiceRequest, type ProblemRequest } from "./problem.js";
+import { recordSubmission, submissionStats, type SubmissionOutcome } from "./submissions.js";
 import options from "./options.js";
 import fs from "fs";
 import path from "path";
 import crypto from "crypto";
+
+await fs.promises.mkdir(options.stateDir, { recursive: true, mode: 0o700 });
 
 const browser = await chromium.launch({
   channel: "chromium",
@@ -15,33 +18,27 @@ const browser = await chromium.launch({
 
 const app = new Hono();
 
-interface ProblemRequest {
-  timestamp: string;
-  latitude: number;
-  longitude: number;
-  "image[]": File[];
-  problemDetail?: string;
-  description?: string;
-  address?: string;
-}
-
 app.get("/ping", async (c) => {
   return c.text("Hello world", 200);
-})
+});
 
-async function reportProblem(body: ProblemRequest, logWithId: any) {
-  let address = body.address;
-  if (address == null) {
-    address = await reverseGeocode(body.latitude, body.longitude);
-    logWithId(`Reverse geocode: (${body.latitude},${body.longitude}) -> ${address}`);
+app.get("/stats", async (c) => {
+  try {
+    return c.json(await submissionStats());
+  } catch (error) {
+    console.error("Error reading submission stats:", error);
+    return c.json({ message: "Submission stats unavailable" }, 500);
   }
+});
 
-  // TODO UUIDv7 PIMBL id?
-  const requestDatetime = Date.now();
-
+async function reportProblem(
+  problem: Omit<ProblemRequest, "imagePaths">, images: File[], requestId: string,
+  logWithId: typeof console.info, setStep: (step: string) => void,
+) {
+  setStep("Store attachments");
   const imagePaths = await Promise.all(
-    body["image[]"].slice(0, 3).map(async (file, i) => {
-      const filename = `${requestDatetime}-${i}-${file.name}`;
+    images.map(async (file, i) => {
+      const filename = `${requestId}-${i}-${path.basename(file.name)}`;
       const filepath = path.join(options.stateDir, filename);
 
       const arrayBuffer = await file.arrayBuffer();
@@ -51,58 +48,79 @@ async function reportProblem(body: ProblemRequest, logWithId: any) {
     }),
   );
 
-  const problem = {
-    problemDetail: body.problemDetail || "Blocked Bike Lane",
-    observedDatetime: new Date(body.timestamp),
-    description: body.description || "Vehicle parked in bike lane",
-    address,
-    imagePaths,
-  };
-
-  const context = await browser.newContext();
-  const page = await context.newPage();
+  setStep("Start browser session");
+  const context = await browser.newContext({ timezoneId: PORTAL_TIME_ZONE, serviceWorkers: "block" });
   try {
-    const srNumber = await submitServiceRequest(page, problem, logWithId);
-    logWithId("SR Number", srNumber);
-    return srNumber;
+    const page = await context.newPage();
+    return await submitServiceRequest(page, { ...problem, imagePaths }, logWithId, setStep);
   } finally {
-    await page.close();
-    await context.close();
+    await context.close().catch((error) => logWithId("Browser cleanup failed:", error));
   }
 }
 
+function readCoordinate(value: unknown, limit: number): number | undefined {
+  if (typeof value !== "string" || !value.trim()) return undefined;
+  const number = Number(value);
+  if (Number.isFinite(number) && Math.abs(number) <= limit) return number;
+}
+
 app.post("/problem", async (c) => {
-  // TODO validate request body
-  const body = (await c.req.parseBody()) as unknown as ProblemRequest;
-
-  // Generate unique identifier from request body and submission time
-  const identifierData = {
-    timestamp: body.timestamp,
-    latitude: body.latitude,
-    longitude: body.longitude
+  const requestId = crypto.randomUUID();
+  const timestamp = new Date().toISOString();
+  const logWithId: typeof console.info = (...args) => console.info(`[${requestId}]`, ...args);
+  logWithId("POST /problem");
+  let step = "Validate request";
+  let latitude: number | undefined;
+  let longitude: number | undefined;
+  const setStep = (value: string) => { step = value; };
+  const record = async (outcome: SubmissionOutcome) => {
+    await recordSubmission({ requestId, timestamp, latitude, longitude, ...outcome }).catch((error) => {
+      console.error(`[${requestId}]`, "Could not persist submission outcome:", error);
+    });
   };
-  const uniqueIdentifier = crypto
-    .createHash("sha256")
-    .update(JSON.stringify(identifierData))
-    .digest("hex")
-    .substring(0, 16);
-
-  function logWithId(message: any, ...optionalParams: any[]): void {
-    console.info("[" + uniqueIdentifier + "]", message, ...optionalParams);
+  const fail = async (error: unknown, message: string, status: 400 | 502) => {
+    console.error(`[${requestId}]`, `Submission failed at ${step}:`, error);
+    await record({ outcome: "failure", step, error: error instanceof Error ? error.message : String(error) });
+    return c.json({ success: false, message, requestId }, status);
+  };
+  let body;
+  try {
+    body = await c.req.parseBody();
+  } catch (error) {
+    return fail(error, "Invalid form body", 400);
   }
-
-  const { "image[]": images, ...bodyExceptImages } = body;
-  logWithId("POST /problem", JSON.stringify({ ...bodyExceptImages, imageCount: images.length }));
-
-  // Continue processing in the background without blocking the response
-  reportProblem(body, logWithId);
-
-  // Return immediately
-  return c.json({
-    success: true,
-    message: "Request received and processing",
-    submittedAt: new Date().toISOString(),
-  });
+  const observedDatetime = new Date(typeof body.timestamp === "string" ? body.timestamp : "");
+  latitude = readCoordinate(body.latitude, 90);
+  longitude = readCoordinate(body.longitude, 180);
+  const explicitAddress = typeof body.address === "string" ? body.address.trim() : "";
+  const images: unknown = body["image[]"] ?? [];
+  if (!Number.isFinite(observedDatetime.getTime()) || (!explicitAddress && (latitude === undefined || longitude === undefined))) {
+    const message = "A valid timestamp and address or coordinates are required";
+    return fail(message, message, 400);
+  }
+  if (!Array.isArray(images) || images.length > 3 || !images.every((image): image is File => image instanceof File && image.size > 0)) {
+    const message = "Attach up to three non-empty files";
+    return fail(message, message, 400);
+  }
+  try {
+    setStep("Resolve incident address");
+    const address = explicitAddress || await reverseGeocode(latitude!, longitude!);
+    const serviceRequestNumber = await reportProblem({
+      problemDetail: typeof body.problemDetail === "string" && body.problemDetail || "Blocked Bike Lane",
+      observedDatetime,
+      description: typeof body.description === "string" && body.description || "Vehicle parked in bike lane",
+      address,
+    }, images, requestId, logWithId, setStep);
+    if (serviceRequestNumber === null) {
+      await record({ outcome: "dry_run" });
+      return c.json({ success: true, dryRun: true });
+    }
+    logWithId("Submission confirmed; 311 service request number:", serviceRequestNumber);
+    await record({ outcome: "success", serviceRequestNumber });
+    return c.json({ success: true, serviceRequestNumber, submittedAt: new Date().toISOString() });
+  } catch (error) {
+    return fail(error, "Could not confirm the 311 submission", 502);
+  }
 });
 
 const server = serve({ fetch: app.fetch, port: options.port }, (info) => {
