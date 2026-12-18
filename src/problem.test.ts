@@ -4,6 +4,7 @@ import { chromium } from "playwright";
 import { submitServiceRequest, type ProblemRequest } from "./problem.js";
 import options from "./options.js";
 import { solveCaptcha } from "./captcha.js";
+import { reverseGeocodeMapsco } from "./geocode.js";
 
 vi.mock("./captcha.js", () => ({ solveCaptcha: vi.fn().mockResolvedValue("mock-token") }));
 
@@ -143,4 +144,22 @@ test("does not select an address that does not match the report", async () => {
   const page = await mockedPage();
   await assert.rejects(submitServiceRequest(page, { ...problem, address: "400 Bridge St" }, vi.fn()), /one matching address/);
   assert.equal(await page.evaluate(() => "submitClicked" in window), false);
+});
+
+test("accepts an NYC311 suggestion for a Maps.co street address and borough", async () => {
+  const previousApiKey = options.mapscoApiKey;
+  options.mapscoApiKey = "mock-key";
+  const fetch = vi.spyOn(globalThis, "fetch").mockResolvedValue(Response.json({
+    address: { house_number: "382", road: "Bridge St", suburb: "Brooklyn" },
+  }));
+  try {
+    const address = await reverseGeocodeMapsco(40.69, -73.99);
+    assert.equal(address, "382 Bridge St, Brooklyn");
+    const page = await mockedPage();
+    assert.equal(await submitServiceRequest(page, { ...problem, address }, vi.fn()), null);
+    assert.equal(await page.getByRole("button", { name: "Complete and Submit" }).isVisible(), true);
+  } finally {
+    fetch.mockRestore();
+    options.mapscoApiKey = previousApiKey;
+  }
 });
