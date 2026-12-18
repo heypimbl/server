@@ -22,11 +22,13 @@ vi.mock("./problem.js", () => ({
 }));
 vi.mock("./geocode.js", () => ({ reverseGeocode: mocks.geocode }));
 
+let stateRoot: string;
 let stateDir: string;
 let fetchApp: (request: Request) => Promise<Response>;
 
 beforeAll(async () => {
-  stateDir = await mkdtemp(path.join(tmpdir(), "pimbl-test-"));
+  stateRoot = await mkdtemp(path.join(tmpdir(), "pimbl-test-"));
+  stateDir = path.join(stateRoot, "state");
   vi.stubEnv("PIMBL_STATE_DIR", stateDir);
   await import("./index.js");
   fetchApp = mocks.serve.mock.calls[0]?.[0].fetch;
@@ -34,7 +36,7 @@ beforeAll(async () => {
 
 afterAll(async () => {
   vi.unstubAllEnvs();
-  await rm(stateDir, { recursive: true, force: true });
+  await rm(stateRoot, { recursive: true, force: true });
 });
 
 function postProblem(overrides: Record<string, string> = {}) {

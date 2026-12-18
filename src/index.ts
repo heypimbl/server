@@ -9,6 +9,8 @@ import fs from "fs";
 import path from "path";
 import crypto from "crypto";
 
+await fs.promises.mkdir(options.stateDir, { recursive: true, mode: 0o700 });
+
 const browser = await chromium.launch({
   channel: "chromium",
   executablePath: options.chromiumPath,

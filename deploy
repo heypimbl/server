@@ -20,6 +20,6 @@ EOF
 chmod +x dist/serve
 
 # Deploy
-rsync -rlp --chmod=Dg+s,ug+rw,o-w,+X --del dist/ pimbl.mou.fo:/opt/pimbl/app/
+rsync -rlp --chmod=Dg+s,ug+rw,o-w,+X --del --exclude=/state/ dist/ pimbl.mou.fo:/opt/pimbl/app/
 
 ssh pimbl.mou.fo sudo systemctl restart pimbl.service
